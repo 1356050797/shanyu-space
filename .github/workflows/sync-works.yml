@@ -1,0 +1,37 @@
+name: sync-works
+
+on:
+  push:
+    paths:
+      - 'ZP/**'
+      - '.github/workflows/sync-works.yml'
+      - 'scripts/build_works.py'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 生成作品清单
+        run: python scripts/build_works.py
+
+      - name: 提交变更
+        run: |
+          git config user.name "shanyu-bot"
+          git config user.email "shanyu-bot@users.noreply.github.com"
+          git add ZP/works.json index.html
+          if git diff --cached --quiet; then
+            echo "清单无变化，跳过提交"
+          else
+            git commit -m "chore: 自动同步作品清单"
+            git push
+          fi
