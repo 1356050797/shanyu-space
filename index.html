@@ -385,11 +385,6 @@ body.dragging::after{content:"松开即可读取 ZP 文件夹";position:fixed;in
         <div class="sec-tag"><span class="num">02</span><span class="lab">WORKS</span><span class="rule" style="width:120px;flex:none"></span></div>
         <h2>作品与现场</h2>
       </div>
-      <div class="works-tools">
-        <span class="works-count" id="count">正在读取…</span>
-        <button class="refresh" id="connectBtn" type="button">连接作品文件夹</button>
-        <button class="refresh" id="refreshBtn" type="button">重新读取</button>
-      </div>
     </div>
     <div class="grid" id="gallery"></div>
   </div>
@@ -449,228 +444,30 @@ addEventListener('mousemove', e => {
 }, {passive:true});
 
 /* =========================================================
-   作品：ZP 文件夹
-   ZP/1.jpg        封面
-   ZP/1/           与封面同名的工程文件夹
-        s.txt       工程名（第一行）
-        彩平图、效果图（也可放在 彩平/ 效果图/ 子文件夹里）
-   读取方式：1) 点「连接作品文件夹」选一次 ZP（会记住）
-             2) 直接把 ZP 文件夹拖进页面
+   作品：读取 ZP/works.json（随站点一起部署的静态数据）
+   ZP/<封面>.jpg  +  ZP/<同名文件夹>/ 彩平 · 效果图
    ========================================================= */
-const IMG_RE = /\.(jpe?g|png|webp|gif|JPG|PNG)$/;
 const gallery = document.getElementById('gallery');
-const countEl = document.getElementById('count');
-const connectBtn = document.getElementById('connectBtn');
+const BIG_BYTES = 30 * 1024 * 1024;
 
 let projects = [];
-let rootHandle = null;
 let activeIdx = -1;
 
 const sortKey = s => s.replace(/(\d+)/g, m => m.padStart(6, '0'));
 const naturalSort = (a, b) => sortKey(a).localeCompare(sortKey(b));
+const fileName = u => decodeURIComponent(String(u).split('/').pop()).replace(/\.[^.]+$/, '');
 
-function kindOf(name){
-  if (/彩平|平面/.test(name)) return '彩平';
-  if (/效果|render/i.test(name)) return '效果图';
-  return '其他';
-}
-const pretty = n => n.replace(/\.[^.]+$/, '');
-const BIG_MB = 22;                       // 超过这个大小不生成缩略图，点开单独看
-const BIG_BYTES = BIG_MB * 1024 * 1024;
-
-/* ---------- IndexedDB：记住上次选择的文件夹 ---------- */
-function idbOpen(){
-  return new Promise((res, rej) => {
-    const req = indexedDB.open('shanyu-zp', 1);
-    req.onupgradeneeded = () => req.result.createObjectStore('h');
-    req.onsuccess = () => res(req.result);
-    req.onerror = () => rej(req.error);
+function normalize(list){
+  return list.map(p => {
+    const images = []
+      .concat((p.plans || []).map(u => ({url: u, name: fileName(u), kind: '彩平', size: 0, big: false})))
+      .concat((p.renders || []).map(u => ({url: u, name: fileName(u), kind: '效果图', size: p.sizes && p.sizes[u] || 0, big: (p.sizes && p.sizes[u] || 0) > BIG_BYTES})));
+    return {key: p.folder, title: p.title || '', coverUrl: p.cover, images, loaded: true};
   });
 }
-async function saveHandle(h){
-  try{
-    const db = await idbOpen();
-    await new Promise((res, rej) => {
-      const tx = db.transaction('h', 'readwrite');
-      tx.objectStore('h').put(h, 'zp');
-      tx.oncomplete = res; tx.onerror = () => rej(tx.error);
-    });
-  }catch(e){}
-}
-async function loadHandle(){
-  try{
-    const db = await idbOpen();
-    return await new Promise((res, rej) => {
-      const tx = db.transaction('h', 'readonly');
-      const q = tx.objectStore('h').get('zp');
-      q.onsuccess = () => res(q.result || null);
-      q.onerror = () => rej(q.error);
-    });
-  }catch(e){ return null; }
-}
 
-/* ---------- 方式一：FileSystemDirectoryHandle ---------- */
-async function collectImages(dir){
-  const out = [];
-  for await (const [name, entry] of dir.entries()){
-    if (entry.kind === 'file'){
-      if (/^s\.txt$/i.test(name) || !IMG_RE.test(name)) continue;
-      const f = await entry.getFile();
-      out.push({url: URL.createObjectURL(f), name, kind: kindOf(name), size: f.size, big: f.size > BIG_BYTES});
-    }else if (entry.kind === 'directory'){
-      const kind = kindOf(name);
-      for await (const [n2, e2] of entry.entries()){
-        if (e2.kind !== 'file' || !IMG_RE.test(n2)) continue;
-        const f2 = await e2.getFile();
-        out.push({url: URL.createObjectURL(f2), name: n2, kind, size: f2.size, big: f2.size > BIG_BYTES});
-      }
-    }
-  }
-  return out;
-}
-async function readTitle(dir){
-  try{
-    let fh = null;
-    for await (const [name, e] of dir.entries()){
-      if (e.kind === 'file' && /^s\.txt$/i.test(name)){ fh = e; break; }
-    }
-    if (!fh) return '';
-    const f = await fh.getFile();
-    return (await f.text()).trim().split(/\r?\n/)[0].trim();
-  }catch(e){ return ''; }
-}
-
-async function buildFromHandle(root){
-  const list = [];
-  for await (const [name, entry] of root.entries()){
-    if (entry.kind !== 'file' || !IMG_RE.test(name)) continue;
-    const key = name.replace(/\.[^.]+$/, '');
-    let dir = null;
-    try{ dir = await root.getDirectoryHandle(key); }catch(e){}
-    list.push({
-      key,
-      coverUrl: URL.createObjectURL(await entry.getFile()),
-      title: '',
-      images: null,
-      loaded: false,
-      loader: dir ? (async () => ({images: await collectImages(dir), title: await readTitle(dir)})) : null
-    });
-  }
-  list.sort((a, b) => naturalSort(a.key, b.key));
-  for (const p of list){
-    if (!p.loader) continue;
-    try{ p.title = await readTitle(await root.getDirectoryHandle(p.key)); }catch(e){}
-  }
-  projects = list;
-  renderCards('已读取 ' + projects.length + ' 件作品');
-  if (!projects.length) emptyState('ZP 里没找到封面图', '把封面图（如 <code>1.jpg</code>）和同名文件夹（<code>1/</code>）放进 ZP。');
-}
-
-/* ---------- 方式二：拖拽进来的 FileSystemDirectoryEntry ---------- */
-function readAll(reader){
-  return new Promise((res, rej) => {
-    const out = [];
-    const step = () => reader.readEntries(batch => {
-      if (!batch.length) return res(out);
-      out.push(...batch); step();
-    }, rej);
-    step();
-  });
-}
-const entryFile = e => new Promise((res, rej) => e.file(res, rej));
-const entryDir = (root, name) => new Promise((res, rej) => root.getDirectory(name, {}, res, rej));
-
-async function buildFromEntry(root){
-  const kids = await readAll(root.createReader());
-  const list = [];
-  for (const e of kids){
-    if (!e.isFile || !IMG_RE.test(e.name)) continue;
-    const key = e.name.replace(/\.[^.]+$/, '');
-    let dir = null;
-    try{ dir = await entryDir(root, key); }catch(err){}
-    list.push({
-      key,
-      coverUrl: URL.createObjectURL(await entryFile(e)),
-      title: '',
-      images: null,
-      loaded: false,
-      loader: async () => {
-        const imgs = [];
-        for (const k of (dir ? await readAll(dir.createReader()) : [])){
-          if (k.isFile){
-            if (/^s\.txt$/i.test(k.name) || !IMG_RE.test(k.name)) continue;
-            const fk = await entryFile(k);
-            imgs.push({url: URL.createObjectURL(fk), name: k.name, kind: kindOf(k.name), size: fk.size, big: fk.size > BIG_BYTES});
-          }else if (k.isDirectory){
-            const kind = kindOf(k.name);
-            for (const f2 of await readAll(k.createReader())){
-              if (f2.isFile && IMG_RE.test(f2.name)){
-                const ff = await entryFile(f2);
-                imgs.push({url: URL.createObjectURL(ff), name: f2.name, kind, size: ff.size, big: ff.size > BIG_BYTES});
-              }
-            }
-          }
-        }
-        let title = '';
-        try{
-          const tf = await new Promise((res, rej) => dir.getFile('s.txt', {}, res, rej));
-          title = (await tf.text()).trim().split(/\r?\n/)[0].trim();
-        }catch(err){}
-        return {images: imgs, title};
-      }
-    });
-  }
-  list.sort((a, b) => naturalSort(a.key, b.key));
-  projects = list;
-  renderCards('已读取 ' + projects.length + ' 件作品（拖入）');
-  if (!projects.length) emptyState('ZP 里没找到封面图', '把封面图（如 <code>1.jpg</code>）和同名文件夹（<code>1/</code>）放进 ZP。');
-}
-
-/* ---------- 方式三：兜底，按编号探测 ---------- */
-function probe(src){
-  return new Promise(res => {
-    const img = new Image();
-    img.onload = () => res(true);
-    img.onerror = () => res(false);
-    img.src = src;
-  });
-}
-async function buildFromProbe(){
-  const EXT = ['jpg','jpeg','png','webp','gif','JPG','PNG'];
-  const list = [];
-  let n = 1, miss = 0;
-  while (miss < 3 && n <= 500){
-    let hit = null;
-    for (const ext of EXT){
-      const src = 'ZP/' + n + '.' + ext;
-      if (await probe(src)){ hit = src; break; }
-    }
-    if (hit){ list.push({key:String(n), coverUrl:hit, title:'', images:null, loaded:false, loader:null}); miss = 0; }
-    else miss++;
-    n++;
-  }
-  projects = list;
-  if (!projects.length){
-    countEl.textContent = '未检测到图片（0 件作品）';
-    emptyState('还没有放作品',
-      '点上方「连接作品文件夹」选一次 <code>ZP</code> 文件夹（只需一次，之后会记住）；<br>或者直接把 <code>ZP</code> 文件夹拖进这个页面。');
-    return;
-  }
-  renderCards('已读取 ' + projects.length + ' 件作品');
-}
-
-function emptyState(title, html){
-  gallery.innerHTML =
-    '<div class="empty" style="grid-column:1/-1">' +
-      '<div class="big">' + title + '</div>' +
-      '<p>' + html + '</p>' +
-    '</div>';
-}
-
-/* ---------- 卡片 ---------- */
-function renderCards(msg){
+function renderCards(){
   gallery.innerHTML = '';
-  countEl.textContent = msg;
   projects.forEach((p, i) => {
     const card = document.createElement('div');
     card.className = 'card';
@@ -693,49 +490,16 @@ const pSub = document.getElementById('projSub');
 const pBody = document.getElementById('projBody');
 const pKick = document.getElementById('projKick');
 
-async function openProject(i){
+function openProject(i){
   activeIdx = i;
   const p = projects[i];
   if (!p) return;
 
   pKick.textContent = 'PROJECT ' + String(i + 1).padStart(2, '0') + ' / ' + String(projects.length).padStart(2, '0');
   pTitle.textContent = p.title || ('作品 ' + String(i + 1).padStart(2, '0'));
-  pSub.textContent = '正在读取…';
-  pBody.innerHTML = '';
+  pSub.textContent = p.images.length ? (p.images.length + ' 张 · 彩平 / 效果图') : '';
   panel.classList.add('open');
   document.body.style.overflow = 'hidden';
-
-  if (!p.loaded){
-    if (p.loader){
-      try{
-        const r = await p.loader();
-        p.images = r.images;
-        if (r.title) p.title = r.title;
-      }catch(err){ p.images = []; }
-      p.loaded = true;
-    }else{
-      p.images = [];
-      p.loaded = true;
-    }
-  }
-
-  pTitle.textContent = p.title || ('作品 ' + String(i + 1).padStart(2, '0'));
-  pSub.textContent = p.images.length ? (p.images.length + ' 张 · 彩平 / 效果图') : '';
-
-  if (!p.images.length){
-    pBody.innerHTML =
-      '<div class="empty" style="grid-column:1/-1">' +
-        '<div class="big">' + (p.loader ? '这个工程文件夹里还没有图片' : '还没连接文件夹') + '</div>' +
-        '<p>' + (p.loader
-          ? '把彩平、效果图放进 <code>ZP/' + p.key + '/</code>，工程名写进 <code>s.txt</code>。'
-          : '浏览器不允许直接列目录：点下面按钮选一次 <code>ZP</code> 文件夹，就能读到 <code>' + p.key + '/</code> 里的全部内容。') +
-        '</p>' +
-        (p.loader ? '' : '<button class="refresh" id="inlineConnect" type="button">连接作品文件夹</button>') +
-      '</div>';
-    const ic = document.getElementById('inlineConnect');
-    if (ic) ic.addEventListener('click', pickFolder);
-    return;
-  }
 
   const cfg = [['彩平', '彩平 · 平面'], ['效果图', '效果图'], ['其他', '其他']];
   let html = '';
@@ -746,25 +510,15 @@ async function openProject(i){
             '<span>' + imgs.length + ' 张</span><i></i></div><div class="proj-grid' + (k === '彩平' ? ' proj-grid--plan' : '') + '">';
     imgs.forEach(img => {
       const i0 = p.images.indexOf(img);
-      if (img.big){
-        html += '<figure class="shot shot-big" data-i="' + i0 + '">' +
-                '<div class="bigface"><em>全景 / 大图</em><span>' + Math.round(img.size / 1048576) + ' MB · 点击单独打开</span></div>' +
-                '<figcaption>' + pretty(img.name) + '</figcaption></figure>';
-      }else{
-        html += '<figure class="shot' + (k === '彩平' ? ' shot-plan' : '') + '" data-i="' + i0 + '">' +
-                '<img src="' + img.url + '" alt="' + img.name + '" loading="lazy">' +
-                '<figcaption>' + pretty(img.name) + '</figcaption></figure>';
-      }
+      html += '<figure class="shot' + (k === '彩平' ? ' shot-plan' : '') + '" data-i="' + i0 + '">' +
+              '<img src="' + img.url + '" alt="' + img.name + '" loading="lazy">' +
+              '<figcaption>' + img.name + '</figcaption></figure>';
     });
     html += '</div></div>';
   });
   pBody.innerHTML = html;
   pBody.querySelectorAll('.shot').forEach(el => {
-    el.addEventListener('click', () => {
-      const it = p.images[+el.dataset.i];
-      if (it && it.big){ window.open(it.url, '_blank'); return; }
-      openViewer(p, +el.dataset.i);
-    });
+    el.addEventListener('click', () => openViewer(p, +el.dataset.i));
   });
 }
 
@@ -790,7 +544,7 @@ function drawViewer(){
   const it = vList[vIdx];
   if (!it) return;
   vImg.src = it.url;
-  vCap.textContent = it.kind + ' · ' + pretty(it.name) + '　' + (vIdx + 1) + ' / ' + vList.length;
+  vCap.textContent = it.kind + ' · ' + it.name + '　' + (vIdx + 1) + ' / ' + vList.length;
 }
 function closeViewer(){ viewer.classList.remove('open'); }
 function stepViewer(d){ vIdx = (vIdx + d + vList.length) % vList.length; drawViewer(); }
@@ -813,82 +567,23 @@ addEventListener('keydown', e => {
   }
 });
 
-/* ---------- 连接文件夹 / 拖拽 ---------- */
-let busy = false;
-async function pickFolder(){
-  if (busy) return;
-  if (typeof window.showDirectoryPicker !== 'function'){
-    countEl.textContent = '这个浏览器不支持，请用 Edge / Chrome 打开，或把 ZP 文件夹拖进页面';
-    return;
-  }
-  busy = true;
+/* ---------- 启动：直接读随站点部署的作品数据 ---------- */
+(async function boot(){
   try{
-    if (rootHandle && rootHandle.requestPermission){
-      const st = await rootHandle.requestPermission({mode:'read'});
-      if (st === 'granted'){
-        closeProject();
-        await buildFromHandle(rootHandle);
-        connectBtn.textContent = '已连接 ZP';
-        return;
-      }
-    }
-    const h = await window.showDirectoryPicker({id:'zp-folder', mode:'read'});
-    rootHandle = h;
-    await saveHandle(h);
-    closeProject();
-    await buildFromHandle(h);
-    connectBtn.textContent = '已连接 ZP';
+    const res = await fetch('ZP/works.json', {cache: 'no-store'});
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    projects = normalize(data.projects || []).sort((a, b) => naturalSort(a.key, b.key));
   }catch(err){
-    const name = err && err.name;
-    countEl.textContent = name === 'AbortError' ? '已取消选择' : ('读取失败：' + ((err && err.message) || name || err));
-  }finally{ busy = false; }
-}
-connectBtn.addEventListener('click', pickFolder);
-document.getElementById('refreshBtn').addEventListener('click', () => {
-  if (rootHandle) buildFromHandle(rootHandle);
-  else if (projects.length && projects[0].loader) renderCards('已读取 ' + projects.length + ' 件作品');
-  else scan();
-});
-
-/* 拖拽整个 ZP 文件夹进来 */
-let dragDepth = 0;
-addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; document.body.classList.add('dragging'); });
-addEventListener('dragover', e => e.preventDefault());
-addEventListener('dragleave', () => { if (--dragDepth <= 0){ dragDepth = 0; document.body.classList.remove('dragging'); } });
-addEventListener('drop', async e => {
-  e.preventDefault();
-  dragDepth = 0;
-  document.body.classList.remove('dragging');
-  const items = e.dataTransfer && e.dataTransfer.items;
-  if (!items || !items.length) return;
-  const entry = items[0].webkitGetAsEntry && items[0].webkitGetAsEntry();
-  if (!entry || !entry.isDirectory){ countEl.textContent = '请拖入 ZP 文件夹'; return; }
-  countEl.textContent = '正在读取拖入的文件夹…';
-  try{ await buildFromEntry(entry); }
-  catch(err){ countEl.textContent = '读取失败：' + ((err && err.message) || err); }
-});
-
-/* ---------- 启动 ---------- */
-async function scan(){
-  gallery.innerHTML = '';
-  countEl.textContent = '正在读取…';
-  const saved = await loadHandle();
-  if (saved){
-    rootHandle = saved;
-    let st = 'granted';
-    try{ st = await saved.queryPermission({mode:'read'}); }catch(e){ st = 'prompt'; }
-    if (st === 'granted'){
-      connectBtn.textContent = '已连接 ZP';
-      await buildFromHandle(saved);
-      return;
-    }
-    connectBtn.textContent = '重新连接 ZP';
-    await buildFromProbe();
-    return;
+    projects = [];
   }
-  await buildFromProbe();
-}
-scan();
+  if (projects.length){
+    renderCards();
+  }else{
+    document.getElementById('works').style.display = 'none';
+  }
+})();
+
 </script>
 </body>
 </html>
